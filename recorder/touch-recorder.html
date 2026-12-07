@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#00ff00">
+<title>Touch recorder</title>
+<!--
+  Touch recorder for the phone screen swap (SYSTEM.md).
+  The phone shows a flat key green with four small corner marks and logs every touch with its time, so the screen
+  shown later can be replayed from the real touches: finger and screen always match.
+  1. On the Mac: python3 serve.py. Open the address it prints on the phone (any browser, Telegram's too).
+  2. Start filming, then pick the take's length (15, 30 or 60 s). A countdown, then one white flash (the sync mark the
+     script finds in the video), then green.
+  3. Film the person using the phone. Touch freely: every touch is logged.
+  4. The take stops by itself at the end of its length, with a second white flash, and the log goes to the Mac by itself
+     (recorder/serve.py saves it in recorder/logs/). Only if the Mac cannot be reached: Share or Download by hand.
+     Closed too early? Open the page again: "Save the last take".
+-->
+<style>
+  :root { --key: #00ff00; --ink: #0b0b0b; --paper: #ffffff; }
+  html, body { margin: 0; height: 100%; background: var(--key); overflow: hidden; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none; }
+  body { font: 17px/1.4 -apple-system, system-ui, sans-serif; color: var(--ink); }
+  #stage { position: fixed; inset: 0; background: var(--key); }
+  .mark { position: fixed; width: 18px; height: 18px; display: none; }
+  .mark::before, .mark::after { content: ""; position: absolute; left: 50%; top: 50%; width: 18px; height: 2px;
+    background: #0a5a0a; transform: translate(-50%, -50%) rotate(45deg); }
+  .mark::after { transform: translate(-50%, -50%) rotate(-45deg); }
+  .recording .mark { display: block; }
+  #tl { left: 22px; top: 22px; } #tr { right: 22px; top: 22px; } #bl { left: 22px; bottom: 22px; } #br { right: 22px; bottom: 22px; }
+  #panel { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; padding: 24px; text-align: center; background: var(--key); }
+  .recording #panel { display: none; }
+  #panel h1 { font-size: 22px; margin: 0; }
+  #panel p { margin: 0; max-width: 320px; }
+  button, a.btn { font: 600 18px -apple-system, system-ui, sans-serif; padding: 14px 26px; border-radius: 14px;
+    border: 2px solid var(--ink); background: var(--paper); color: var(--ink); text-decoration: none; min-width: 200px; }
+  #count { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    font: 700 120px -apple-system, system-ui, sans-serif; color: #0a5a0a; background: var(--key); }
+  #flash { position: fixed; inset: 0; background: #fff; display: none; }
+  #starts { display: flex; flex-direction: column; gap: 12px; align-items: center; }
+  #saved { display: none; flex-direction: column; gap: 12px; align-items: center; }
+  #summary { font-variant-numeric: tabular-nums; }
+  #sent { font-weight: 600; }
+  #manual { display: none; flex-direction: column; gap: 12px; align-items: center; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div class="mark" id="tl"></div><div class="mark" id="tr"></div><div class="mark" id="bl"></div><div class="mark" id="br"></div>
+<div id="panel">
+  <h1>Touch recorder</h1>
+  <p id="intro">Start filming first, then pick how long the take is. It stops by itself.</p>
+  <div id="starts">
+    <button type="button" data-seconds="15">Start · 15 s</button>
+    <button type="button" data-seconds="30">Start · 30 s</button>
+    <button type="button" data-seconds="60">Start · 60 s</button>
+  </div>
+  <button id="recover" type="button" style="display:none">Save the last take</button>
+  <div id="saved">
+    <p id="summary"></p>
+    <p id="sent"></p>
+    <div id="manual">
+      <button id="share" type="button">Share the log</button>
+      <a class="btn" id="download" download>Download the log</a>
+    </div>
+    <button id="again" type="button">Record again</button>
+  </div>
+</div>
+<div id="count"></div>
+<div id="flash"></div>
+<script>
+(function () {
+  var body = document.body, panel = document.getElementById("panel");
+  var countEl = document.getElementById("count"), flashEl = document.getElementById("flash");
+  var log = null, t0 = 0, recording = false, stopTimer = null;
+
+  function now() { return Math.round((performance.now() - t0) * 10) / 10; }  // ms since the flash
+
+  function meta() {
+    return {
+      kind: "vetto-touch-log", version: 1,
+      started_at: new Date().toISOString(),
+      screen_css: [window.innerWidth, window.innerHeight],
+      device_pixel_ratio: window.devicePixelRatio || 1,
+      orientation: (screen.orientation && screen.orientation.type) || (window.innerWidth > window.innerHeight ? "landscape" : "portrait"),
+      standalone: !!(navigator.standalone || matchMedia("(display-mode: standalone)").matches),
+      user_agent: navigator.userAgent,
+      flash_ms: 200,
+      note: "t is in ms from the start of the white flash; x, y in CSS pixels from the top-left of the page"
+    };
+  }
+
+  function record(type, e) {
+    if (!recording) return;
+    var t = now();
+    [].forEach.call(e.changedTouches, function (p) {
+      log.events.push({ t: t, type: type, id: p.identifier, x: Math.round(p.clientX * 10) / 10, y: Math.round(p.clientY * 10) / 10,
+                        force: p.force || 0, r: p.radiusX || 0 });
+    });
+  }
+
+  function onTouch(type) {
+    return function (e) {
+      if (!recording) return;  // outside a take the buttons must get their taps
+      e.preventDefault();      // during a take: no scroll, zoom or text selection
+      record(type, e);
+    };
+  }
+  ["start", "move", "end", "cancel"].forEach(function (k) {
+    document.addEventListener("touch" + k, onTouch(k === "start" ? "down" : k === "move" ? "move" : k === "end" ? "up" : "cancel"), { passive: false });
+  });
+  // Desktop testing: the mouse acts as one finger.
+  var mouseDown = false;
+  function fake(type, e) { return { changedTouches: [{ identifier: 0, clientX: e.clientX, clientY: e.clientY }] }; }
+  document.addEventListener("mousedown", function (e) { if (!recording) return; mouseDown = true; record("down", fake("down", e)); });
+  document.addEventListener("mousemove", function (e) { if (mouseDown) record("move", fake("move", e)); });
+  document.addEventListener("mouseup", function (e) { if (!mouseDown) return; mouseDown = false; record("up", fake("up", e)); });
+  document.addEventListener("keydown", function (e) { if (recording && e.key === "Escape") stop(); });
+
+  function start(seconds) {
+    log = { meta: meta(), events: [] };
+    log.meta.take_seconds = seconds;
+    panel.style.display = "none";
+    var n = 3; countEl.style.display = "flex"; countEl.textContent = n;
+    var tick = setInterval(function () {
+      n -= 1;
+      if (n > 0) { countEl.textContent = n; return; }
+      clearInterval(tick); countEl.style.display = "none";
+      // The sync mark: one white flash. t = 0 is the moment it shows.
+      flashEl.style.display = "block";
+      // t = 0 at the first paint of the flash; a browser that holds back paints (a page in the background, some in-app
+      // browsers) starts the take after 50 ms anyway, so it never hangs on white.
+      var begun = false;
+      var begin = function () {
+        if (begun) return; begun = true;
+        t0 = performance.now(); recording = true; body.classList.add("recording");
+        stopTimer = setTimeout(stop, seconds * 1000);  // the take ends by itself
+        setTimeout(function () { flashEl.style.display = "none"; }, log.meta.flash_ms);
+      };
+      requestAnimationFrame(begin);
+      setTimeout(begin, 50);
+    }, 1000);
+  }
+
+  function stop() {
+    if (!recording) return;
+    recording = false; clearTimeout(stopTimer); stopTimer = null;
+    // A finger still down at the end gets its up, so the replay never leaves a touch hanging.
+    var end = now(), down = {};
+    log.events.forEach(function (ev) { if (ev.type === "down" || ev.type === "move") down[ev.id] = ev; else delete down[ev.id]; });
+    Object.keys(down).forEach(function (id) { var ev = down[id]; log.events.push({ t: end, type: "up", id: ev.id, x: ev.x, y: ev.y, force: 0, r: 0 }); });
+    log.meta.duration_ms = Math.round(end);
+    body.classList.remove("recording");
+    // A second white flash at Stop: a take whose filming started after Start still has a sync mark, at its end.
+    // end_flash_ms is when it shows, on the same clock as the touches.
+    log.meta.end_flash_ms = now();
+    flashEl.style.display = "block";
+    setTimeout(function () { flashEl.style.display = "none"; }, log.meta.flash_ms);
+    var json = JSON.stringify(log);
+    try { localStorage.setItem("vetto-touch-log-last", json); } catch (err) {}
+    showSaved(json);
+  }
+
+  function showSaved(json) {
+    var name = "touch-log-" + log.meta.started_at.replace(/[:.]/g, "-") + ".json";
+    var blob = new Blob([json], { type: "application/json" });
+    var a = document.getElementById("download"); a.href = URL.createObjectURL(blob); a.download = name;
+    var downs = log.events.filter(function (ev) { return ev.type === "down"; }).length;
+    document.getElementById("summary").textContent = (log.meta.duration_ms / 1000).toFixed(1) + " s recorded, " + downs + " touches, " + log.events.length + " points.";
+    document.getElementById("intro").style.display = "none";
+    document.getElementById("starts").style.display = "none";
+    document.getElementById("recover").style.display = "none";
+    document.getElementById("saved").style.display = "flex";
+    panel.style.display = "flex";
+    document.getElementById("share").onclick = function () {
+      var file = new File([json], name, { type: "application/json" });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) navigator.share({ files: [file], title: name });
+      else a.click();
+    };
+    send(json);
+  }
+
+  // The log goes to the Mac that served this page (recorder/serve.py), so nothing has to be shared from the phone;
+  // in Telegram's or Instagram's in-app browser that is the only way that works. Share and Download stay as a fallback.
+  function send(json) {
+    var sent = document.getElementById("sent"), manual = document.getElementById("manual");
+    sent.textContent = "Sending to the Mac…"; manual.style.display = "none";
+    var fail = function () {
+      sent.textContent = "Could not reach the Mac. Save the log by hand:";
+      manual.style.display = "flex";
+    };
+    if (location.protocol === "file:") return fail();
+    fetch("log", { method: "POST", headers: { "Content-Type": "application/json" }, body: json })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (r) {
+        sent.textContent = "Saved on the Mac ✓ (" + r.saved + ")";
+        try { localStorage.removeItem("vetto-touch-log-last"); } catch (err) {}
+      })
+      .catch(fail);
+  }
+
+  [].forEach.call(document.querySelectorAll("#starts button"), function (b) {
+    b.addEventListener("click", function () { start(Number(b.dataset.seconds)); });
+  });
+  // A take is kept on the phone after Stop; if the page was closed before the log was shared, it can be saved here.
+  try {
+    var last = localStorage.getItem("vetto-touch-log-last");
+    if (last) {
+      var rec = document.getElementById("recover");
+      rec.style.display = "block";
+      rec.addEventListener("click", function () { log = JSON.parse(last); showSaved(last); });
+    }
+  } catch (err) {}
+  document.getElementById("again").addEventListener("click", function () { location.reload(); });
+  window.__touchLog = function () { return log; };
+})();
+</script>
+</body>
+</html>

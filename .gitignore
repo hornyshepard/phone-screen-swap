@@ -1,0 +1,10 @@
+.venv/
+external/
+out/
+work/
+recorder/logs/
+.env
+.DS_Store
+*.mp4
+*.mov
+*.MOV
